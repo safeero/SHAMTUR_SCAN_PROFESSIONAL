@@ -1,0 +1,291 @@
+name: Build SHAMTUR SCAN APK
+
+on:
+  workflow_dispatch:
+  push:
+    branches:
+      - main
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Java 21
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+
+      - name: Verify Java
+        run: java -version
+
+      - name: Setup Flutter
+        uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+          cache: true
+
+      - name: Validate Flutter package name
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          from pathlib import Path
+          import re
+
+          path = Path('pubspec.yaml')
+          if not path.is_file():
+              raise SystemExit('ERROR: pubspec.yaml is missing from repository root.')
+          text = path.read_text(encoding='utf-8')
+          match = re.search(r'^name:\s*([a-z][a-z0-9_]*)\s*$', text, re.MULTILINE)
+          if not match:
+              raise SystemExit("ERROR: pubspec.yaml must start with a valid package name, e.g. name: shamtur_scan_professional")
+          print('Flutter package name:', match.group(1))
+          PY
+
+      - name: Create Android project files
+        run: flutter create --platforms=android --org com.shamtur.scan .
+
+      - name: Install Android SDK 37 and accept licenses
+        shell: bash
+        run: |
+          set -euo pipefail
+          SDK_ROOT="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-}}"
+          if [[ -z "$SDK_ROOT" ]]; then
+            echo 'ERROR: ANDROID_HOME and ANDROID_SDK_ROOT are not set.'
+            exit 1
+          fi
+
+          SDKMANAGER="$SDK_ROOT/cmdline-tools/latest/bin/sdkmanager"
+          if [[ ! -x "$SDKMANAGER" ]]; then
+            SDKMANAGER="$(find "$SDK_ROOT/cmdline-tools" -type f -name sdkmanager 2>/dev/null | sort | tail -n 1 || true)"
+          fi
+          if [[ -z "$SDKMANAGER" || ! -x "$SDKMANAGER" ]]; then
+            echo 'ERROR: Android sdkmanager was not found.'
+            exit 1
+          fi
+
+          # sdkmanager may finish normally while the `yes` process receives SIGPIPE.
+          # Preserve sdkmanager's exit code rather than failing on yes's broken pipe.
+          set +e
+          yes 2>/dev/null | "$SDKMANAGER" --sdk_root="$SDK_ROOT" --licenses >/dev/null
+          license_status=${PIPESTATUS[1]}
+          set -e
+          if [[ "$license_status" -ne 0 ]]; then
+            echo "ERROR: sdkmanager --licenses failed with exit code $license_status."
+            exit "$license_status"
+          fi
+
+          "$SDKMANAGER" --sdk_root="$SDK_ROOT" --install 'platforms;android-37.0' 'build-tools;37.0.0'
+
+          # Android SDK Manager publishes the API 37.0 package under the
+          # versioned folder android-37.0, while AGP/Gradle resolves
+          # compileSdk 37 using the unversioned folder android-37.
+          # Create the compatibility symlink documented for this API 37 SDK
+          # packaging mismatch, then verify the exact path Gradle will use.
+          VERSIONED_PLATFORM="$SDK_ROOT/platforms/android-37.0"
+          GRADLE_PLATFORM="$SDK_ROOT/platforms/android-37"
+
+          if [[ -f "$VERSIONED_PLATFORM/android.jar" ]]; then
+            if [[ ! -e "$GRADLE_PLATFORM" && ! -L "$GRADLE_PLATFORM" ]]; then
+              ln -s 'android-37.0' "$GRADLE_PLATFORM"
+            elif [[ ! -f "$GRADLE_PLATFORM/android.jar" ]]; then
+              if [[ -L "$GRADLE_PLATFORM" ]]; then
+                rm "$GRADLE_PLATFORM"
+                ln -s 'android-37.0' "$GRADLE_PLATFORM"
+              else
+                echo "ERROR: $GRADLE_PLATFORM exists but has no android.jar."
+                find "$SDK_ROOT/platforms" -maxdepth 2 -name android.jar -print || true
+                exit 1
+              fi
+            fi
+          elif [[ ! -f "$GRADLE_PLATFORM/android.jar" ]]; then
+            echo 'ERROR: Android API 37.0 platform android.jar was not found.'
+            find "$SDK_ROOT/platforms" -maxdepth 2 -name android.jar -print || true
+            exit 1
+          fi
+
+          test -f "$GRADLE_PLATFORM/android.jar"
+          echo 'Android API 37 platform is ready for Gradle:'
+          ls -ld "$VERSIONED_PLATFORM" "$GRADLE_PLATFORM"
+          ls -l "$GRADLE_PLATFORM/android.jar"
+
+      - name: Set compileSdk to 37
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          from pathlib import Path
+          import re
+
+          candidates = [Path('android/app/build.gradle.kts'), Path('android/app/build.gradle')]
+          app = next((p for p in candidates if p.is_file()), None)
+          if app is None:
+              raise SystemExit('ERROR: Android app Gradle file was not generated.')
+
+          text = app.read_text(encoding='utf-8')
+          if app.suffix == '.kts':
+              pattern = r'^(\s*)compileSdk\s*=\s*[^\n]+$'
+              replacement = r'\g<1>compileSdk = 37'
+          else:
+              pattern = r'^(\s*)compileSdkVersion\s+[^\n]+$'
+              replacement = r'\g<1>compileSdkVersion 37'
+
+          updated, count = re.subn(pattern, replacement, text, count=1, flags=re.MULTILINE)
+          if count != 1:
+              raise SystemExit('ERROR: Could not locate generated compileSdk declaration.')
+          app.write_text(updated, encoding='utf-8')
+          print(f'{app}: compileSdk set to 37. targetSdk and minSdk left unchanged.')
+          PY
+
+      - name: Configure Android Bluetooth, USB and network permissions
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          from pathlib import Path
+          import xml.etree.ElementTree as ET
+
+          path = Path('android/app/src/main/AndroidManifest.xml')
+          if not path.is_file():
+              raise SystemExit('ERROR: AndroidManifest.xml was not generated.')
+
+          ns = 'http://schemas.android.com/apk/res/android'
+          ET.register_namespace('android', ns)
+          attr = lambda key: f'{{{ns}}}{key}'
+          tree = ET.parse(path)
+          root = tree.getroot()
+          if root.tag != 'manifest':
+              raise SystemExit('ERROR: Invalid Android manifest root.')
+
+          permission_specs = [
+              ('android.permission.INTERNET', {}),
+              ('android.permission.ACCESS_NETWORK_STATE', {}),
+              ('android.permission.BLUETOOTH_SCAN', {'usesPermissionFlags': 'neverForLocation'}),
+              ('android.permission.BLUETOOTH_CONNECT', {}),
+              ('android.permission.ACCESS_FINE_LOCATION', {'maxSdkVersion': '30'}),
+              ('android.permission.ACCESS_COARSE_LOCATION', {'maxSdkVersion': '30'}),
+          ]
+          existing = {e.get(attr('name')): e for e in root.findall('uses-permission')}
+          for name, attributes in permission_specs:
+              element = existing.get(name)
+              if element is None:
+                  element = ET.Element('uses-permission', {attr('name'): name})
+                  root.append(element)
+              for key, value in attributes.items():
+                  element.set(attr(key), value)
+
+          feature_names = [
+              'android.hardware.bluetooth',
+              'android.hardware.bluetooth_le',
+              'android.hardware.usb.host',
+          ]
+          features = {e.get(attr('name')): e for e in root.findall('uses-feature')}
+          for name in feature_names:
+              element = features.get(name)
+              if element is None:
+                  element = ET.Element('uses-feature', {attr('name'): name})
+                  root.append(element)
+              element.set(attr('required'), 'false')
+
+          ET.indent(tree, space='  ')
+          tree.write(path, encoding='utf-8', xml_declaration=True)
+          print('Android manifest permissions configured.')
+          PY
+
+      - name: Configure Firebase Gradle plugin
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          from pathlib import Path
+          import re
+
+          android = Path('android')
+          settings = next((p for p in [android / 'settings.gradle.kts', android / 'settings.gradle'] if p.is_file()), None)
+          app = next((p for p in [android / 'app' / 'build.gradle.kts', android / 'app' / 'build.gradle'] if p.is_file()), None)
+          if settings is None or app is None:
+              raise SystemExit('ERROR: Android Gradle files not found.')
+
+          plugin = 'com.google.gms.google-services'
+          settings_text = settings.read_text(encoding='utf-8')
+          if plugin not in settings_text:
+              match = re.search(r'plugins\s*\{', settings_text)
+              if not match:
+                  raise SystemExit('ERROR: settings.gradle plugins block not found.')
+              line = ('\n    id("com.google.gms.google-services") version "4.6.0" apply false\n'
+                      if settings.suffix == '.kts'
+                      else "\n    id 'com.google.gms.google-services' version '4.6.0' apply false\n")
+              settings_text = settings_text[:match.end()] + line + settings_text[match.end():]
+              settings.write_text(settings_text, encoding='utf-8')
+
+          app_text = app.read_text(encoding='utf-8')
+          if plugin not in app_text:
+              match = re.search(r'plugins\s*\{', app_text)
+              if not match:
+                  raise SystemExit('ERROR: app Gradle plugins block not found.')
+              line = ('\n    id("com.google.gms.google-services")\n'
+                      if app.suffix == '.kts'
+                      else "\n    id 'com.google.gms.google-services'\n")
+              app_text = app_text[:match.end()] + line + app_text[match.end():]
+              app.write_text(app_text, encoding='utf-8')
+          print('Firebase Google Services plugin configured.')
+          PY
+
+      - name: Validate Firebase configuration and Android package
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import json
+          import re
+          from pathlib import Path
+
+          expected = 'com.shamtur.scan.shamtur_scan_professional'
+          config = Path('.github/workflows/google-services.json')
+          if not config.is_file():
+              raise SystemExit('ERROR: .github/workflows/google-services.json not found.')
+          data = json.loads(config.read_text(encoding='utf-8'))
+          packages = [
+              c.get('client_info', {}).get('android_client_info', {}).get('package_name')
+              for c in data.get('client', [])
+          ]
+          if expected not in packages:
+              raise SystemExit('ERROR: Firebase package name does not match: ' + expected)
+
+          app = next((p for p in [Path('android/app/build.gradle.kts'), Path('android/app/build.gradle')] if p.is_file()), None)
+          if app is None:
+              raise SystemExit('ERROR: Android app Gradle file not found.')
+          gradle = app.read_text(encoding='utf-8')
+          match = re.search(r'applicationId\s*(?:=\s*)?["\']([^"\']+)["\']', gradle)
+          if not match or match.group(1) != expected:
+              actual = match.group(1) if match else 'not found'
+              raise SystemExit('ERROR: Android applicationId mismatch. Found: ' + actual)
+          print('Firebase JSON package and Android applicationId match.')
+          PY
+
+      - name: Copy Firebase configuration
+        run: cp .github/workflows/google-services.json android/app/google-services.json
+
+      - name: Get Flutter dependencies
+        run: flutter pub get
+
+      - name: Generate Android launcher icons
+        run: dart run flutter_launcher_icons
+
+      - name: Build release APK
+        run: flutter build apk --release
+
+      - name: Upload release APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: SHAMTUR-SCAN-PROFESSIONAL-APK
+          path: build/app/outputs/flutter-apk/app-release.apk
+          if-no-files-found: error
